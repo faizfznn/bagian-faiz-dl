@@ -35,6 +35,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 100
 
+    # Tentukan apakah menggunakan CUDA untuk autocast
+    use_cuda = (device.type == 'cuda')
+
     for samples, targets in metric_logger.log_every(
             data_loader, print_freq, header):
         samples = samples.to(device, non_blocking=True)
@@ -43,7 +46,15 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         if mixup_fn is not None:
             samples, targets = mixup_fn(samples, targets)
 
-        with torch.cuda.amp.autocast():
+        # FIX: Gunakan torch.amp.autocast atau lewati jika CPU
+        # Jika CPU, biasanya tidak perlu autocast kecuali support bfloat16, 
+        # kita disable saja agar aman.
+        if use_cuda:
+            with torch.cuda.amp.autocast():
+                outputs = model(samples)
+                loss = criterion(samples, outputs, targets)
+        else:
+            # Jalankan normal tanpa mixed precision di CPU
             outputs = model(samples)
             loss = criterion(samples, outputs, targets)
 
@@ -58,10 +69,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         # this attribute is added by timm on one optimizer (adahessian)
         is_second_order = hasattr(
             optimizer, 'is_second_order') and optimizer.is_second_order
+        
         loss_scaler(loss, optimizer, clip_grad=clip_grad, clip_mode=clip_mode,
                     parameters=model.parameters(), create_graph=is_second_order)
 
-        torch.cuda.synchronize()
+        # FIX: Hanya synchronize jika menggunakan CUDA (GPU NVIDIA)
+        if use_cuda:
+            torch.cuda.synchronize()
+            
         if model_ema is not None:
             model_ema.update(model)
 
@@ -82,13 +97,20 @@ def evaluate(data_loader, model, device):
 
     # switch to evaluation mode
     model.eval()
+    
+    use_cuda = (device.type == 'cuda')
 
     for images, target in metric_logger.log_every(data_loader, 10, header):
         images = images.to(device, non_blocking=True)
         target = target.to(device, non_blocking=True)
 
         # compute output
-        with torch.cuda.amp.autocast():
+        # FIX: Handle autocast untuk CPU vs GPU
+        if use_cuda:
+            with torch.cuda.amp.autocast():
+                output = model(images)
+                loss = criterion(output, target)
+        else:
             output = model(images)
             loss = criterion(output, target)
 
